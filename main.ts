@@ -55,6 +55,23 @@ function inverseCube(c) {
   for (let i = 0; i < 12; i++) { ep[c.ep[i]] = i; eo[c.ep[i]] = c.eo[i]; }
   return { cp, co, ep, eo };
 }
+// Mirror automorphism of the cube group (reflection through the L/R
+// plane), verified mechanically against the move tables: corner
+// permutations are conjugated by the L/R position swap with twists
+// negated, edge permutations conjugated with flips preserved, and a move
+// maps to the mirrored face with its power flipped. Solving the mirrored
+// cube and mapping the solution back through phiMove gives a solution of
+// the original cube from a genuinely different decomposition family.
+const MIRROR_SC = [1, 0, 3, 2, 5, 4, 7, 6];
+const MIRROR_SE = [2, 1, 0, 3, 6, 5, 4, 7, 9, 8, 11, 10];
+const MIRROR_FACE = [0, 4, 2, 3, 1, 5];
+function phiMove(m) { const p = m % 3; return MIRROR_FACE[(m / 3) | 0] * 3 + (p === 1 ? 1 : 2 - p); }
+function phiCube(c) {
+  const cp = new Array(8), co = new Array(8), ep = new Array(12), eo = new Array(12);
+  for (let i = 0; i < 8; i++) { cp[i] = MIRROR_SC[c.cp[MIRROR_SC[i]]]; co[i] = (3 - c.co[MIRROR_SC[i]]) % 3; }
+  for (let i = 0; i < 12; i++) { ep[i] = MIRROR_SE[c.ep[MIRROR_SE[i]]]; eo[i] = c.eo[MIRROR_SE[i]]; }
+  return { cp, co, ep, eo };
+}
 function invertMoves(moves) {
   const out = [];
   for (let i = moves.length - 1; i >= 0; i--) out.push((moves[i] / 3 | 0) * 3 + (2 - moves[i] % 3));
@@ -417,7 +434,7 @@ function solveView(start, budget, best, p2cap, singleCall) {
       path1.pop();
     }
   }
-  for (let bound = h0; bound < best.moves.length && bound <= 14; bound++) {
+  for (let bound = h0; bound < best.moves.length && bound <= 13; bound++) {
     try { dfs1(twist0, flip0, slice0, 0, bound, -1); } catch (e) { if (e === BUDGET_OUT) return; throw e; }
   }
 }
@@ -429,30 +446,44 @@ function solveView(start, budget, best, p2cap, singleCall) {
 // nodes an easy cube does not spend flow to the harder ones. A cube already
 // solved in 15 or fewer stops early: the remaining gain is small next to
 // what the same nodes buy on a 20-move cube.
-const TOTAL_NODE_BUDGET = 350000000;
-const BASE_PER_CUBE = 30000000;
-function solveCube(facelets, allowance, initialBest, stopAt, p2cap, singleCall) {
+const TOTAL_NODE_BUDGET = 420000000;
+const BASE_PER_CUBE = 20000000;
+function solveCube(facelets, allowance, initialBest, stopAt, p2cap, singleCall, mirror) {
   const cube = fromFacelets(facelets);
   if (isSolved(cube)) return { moves: [], used: 0 };
   let bestMoves = initialBest;
   let budgetLeft = allowance;
-  let runsLeft = VIEWS.length * 2;
-  for (const view of VIEWS) {
-    const viewCube = view.perm === null ? cube : fromFacelets(applyPerm(facelets, view.perm));
-    for (const inverse of [false, true]) {
-      const target = inverse ? inverseCube(viewCube) : viewCube;
-      const holder = { moves: new Array(bestMoves === null ? 64 : bestMoves.length).fill(0) };
-      const share = Math.ceil(budgetLeft / runsLeft);
-      const runBudget = { left: share };
-      solveView(target, runBudget, holder, p2cap, singleCall);
-      budgetLeft -= share - runBudget.left;
-      runsLeft--;
-      if (holder.moves.length < 64 && (bestMoves === null || holder.moves.length < bestMoves.length)) {
-        let mapped = inverse ? invertMoves(holder.moves) : holder.moves;
-        if (view.perm !== null) mapped = mapped.map(view.unmap);
-        if ((bestMoves === null || mapped.length < bestMoves.length) && isSolved(applyMoves(cube, mapped))) bestMoves = mapped;
+  const runs = [];
+  if (mirror) {
+    const mc = phiCube(cube);
+    runs.push({ target: mc, unmap: (ms) => ms.map(phiMove) });
+    runs.push({ target: inverseCube(mc), unmap: (ms) => invertMoves(ms).map(phiMove) });
+  } else {
+    for (const view of VIEWS) {
+      const viewCube = view.perm === null ? cube : fromFacelets(applyPerm(facelets, view.perm));
+      for (const inverse of [false, true]) {
+        runs.push({
+          target: inverse ? inverseCube(viewCube) : viewCube,
+          unmap: (ms) => {
+            let mapped = inverse ? invertMoves(ms) : ms;
+            if (view.perm !== null) mapped = mapped.map(view.unmap);
+            return mapped;
+          },
+        });
       }
-      if (budgetLeft <= 0 || (bestMoves !== null && bestMoves.length <= stopAt)) break;
+    }
+  }
+  let runsLeft = runs.length;
+  for (const run of runs) {
+    const holder = { moves: new Array(bestMoves === null ? 64 : bestMoves.length).fill(0) };
+    const share = Math.ceil(budgetLeft / runsLeft);
+    const runBudget = { left: share };
+    solveView(run.target, runBudget, holder, p2cap, singleCall);
+    budgetLeft -= share - runBudget.left;
+    runsLeft--;
+    if (holder.moves.length < 64 && (bestMoves === null || holder.moves.length < bestMoves.length)) {
+      const mapped = run.unmap(holder.moves);
+      if ((bestMoves === null || mapped.length < bestMoves.length) && isSolved(applyMoves(cube, mapped))) bestMoves = mapped;
     }
     if (budgetLeft <= 0 || (bestMoves !== null && bestMoves.length <= stopAt)) break;
   }
@@ -471,7 +502,7 @@ for (const id of ids) faceletsById.set(id, readFileSync(join(I, id, 'cube.txt'),
 let poolLeft = TOTAL_NODE_BUDGET;
 const bestById = new Map();
 for (const id of ids) {
-  const { moves, used } = solveCube(faceletsById.get(id), BASE_PER_CUBE, null, 15, 99, false);
+  const { moves, used } = solveCube(faceletsById.get(id), BASE_PER_CUBE, null, 15, 99, false, false);
   poolLeft -= used;
   bestById.set(id, moves);
 }
@@ -481,7 +512,7 @@ for (let i = 0; i < eligible.length; i++) {
   if (poolLeft <= 0) break;
   const id = eligible[i];
   const share = Math.floor(poolLeft / (eligible.length - i));
-  const { moves, used } = solveCube(faceletsById.get(id), share, bestById.get(id), 16, 12, true);
+  const { moves, used } = solveCube(faceletsById.get(id), share, bestById.get(id), 16, 99, false, true);
   poolLeft -= used;
   if (moves !== null && (bestById.get(id) === null || moves.length < bestById.get(id).length)) bestById.set(id, moves);
 }
