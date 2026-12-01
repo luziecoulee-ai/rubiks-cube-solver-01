@@ -200,92 +200,6 @@ for (let v = 0; v < N_SLICEPERM; v++) PHASE2_MOVES.forEach((m, k) => { slicePerm
 for (let v = 0; v < N_UD; v++) PHASE2_MOVES.forEach((m, k) => { udMove[v * 10 + k] = udOf(multiplyCubie(repUD(v), MOVE_CUBIES[m])); });
 
 
-// ------------------------------------------------- exact phase 1 distances
-// BFS over (slice, flip, twist) cosets to depth 7 (13,209,134 states by the
-// known distribution). Stored bucketed by (slice, flip) with twists sorted
-// ascending inside a bucket, so a lookup is a short binary search. A state
-// absent from the table is at distance >= 8, so the lookup returns 8, still a
-// valid lower bound. EXACT_OFF=1 disables it (returns 0) for A/B measurement.
-const exactOff = new Int32Array(N_SLICE * N_FLIP + 1);
-const exactTw = new Uint16Array(13400000);
-const exactDist = new Uint8Array(13400000);
-const EXACT_OFF = process.env.EXACT_OFF === '1';
-{
-  // Visited set for the BFS: an open-addressing hash table (idx + 1 stored,
-  // 0 = empty). 134MB, half the size of a full-space bitset, which keeps the
-  // startup memory peak well inside the limit.
-  const HBITS = 25;
-  const htab = new Uint32Array(1 << HBITS);
-  const hmask = (1 << HBITS) - 1;
-  const hput = (idx) => {
-    let h = Math.imul(idx, 2654435761) >>> (32 - HBITS);
-    for (;;) {
-      const v = htab[h];
-      if (v === 0) { htab[h] = idx + 1; return true; }
-      if (v === idx + 1) return false;
-      h = (h + 1) & hmask;
-    }
-  };
-  const foundIdx = new Uint32Array(13400000);
-  const foundDist = new Uint8Array(13400000);
-  let nFound = 0;
-  hput(0);
-  foundIdx[nFound] = 0; foundDist[nFound] = 0; nFound++;
-  let frontier = new Uint32Array(1);
-  frontier[0] = 0;
-  for (let d = 0; d < 7; d++) {
-    const next = new Uint32Array(frontier.length * 13 + 64);
-    let nLen = 0;
-    for (let i = 0; i < frontier.length; i++) {
-      const idx = frontier[i];
-      const tw = idx % N_TWIST;
-      const t1 = (idx - tw) / N_TWIST;
-      const fl = t1 % N_FLIP;
-      const sl = (t1 - fl) / N_FLIP;
-      const tb = tw * 18, fb = fl * 18, sb = sl * 18;
-      for (let m = 0; m < 18; m++) {
-        const nidx = (sliceMove[sb + m] * N_FLIP + flipMove[fb + m]) * N_TWIST + twistMove[tb + m];
-        if (hput(nidx)) {
-          next[nLen++] = nidx;
-          foundIdx[nFound] = nidx; foundDist[nFound] = d + 1; nFound++;
-        }
-      }
-    }
-    frontier = next.subarray(0, nLen);
-  }
-  const counts = new Int32Array(N_SLICE * N_FLIP);
-  for (let i = 0; i < nFound; i++) counts[(foundIdx[i] / N_TWIST) | 0]++;
-  let acc = 0;
-  for (let b = 0; b < counts.length; b++) { exactOff[b] = acc; acc += counts[b]; }
-  exactOff[counts.length] = acc;
-  const cursor = Int32Array.from(exactOff.subarray(0, counts.length));
-  for (let i = 0; i < nFound; i++) {
-    const idx = foundIdx[i];
-    const pos = cursor[(idx / N_TWIST) | 0]++;
-    exactTw[pos] = idx % N_TWIST;
-    exactDist[pos] = foundDist[i];
-  }
-  for (let b = 0; b < counts.length; b++) {
-    const lo = exactOff[b], hi = exactOff[b + 1];
-    for (let i = lo + 1; i < hi; i++) {
-      const tv = exactTw[i], dv = exactDist[i];
-      let j = i - 1;
-      while (j >= lo && exactTw[j] > tv) { exactTw[j + 1] = exactTw[j]; exactDist[j + 1] = exactDist[j]; j--; }
-      exactTw[j + 1] = tv; exactDist[j + 1] = dv;
-    }
-  }
-  if (process.env.MEASURE === '1') console.log('exact table states:', nFound);
-}
-function exactLB(sl, fl, tw) {
-  if (EXACT_OFF) return 0;
-  const b = sl * N_FLIP + fl;
-  let lo = exactOff[b];
-  const hi = exactOff[b + 1];
-  let end = hi;
-  while (lo < end) { const mid = (lo + end) >> 1; if (exactTw[mid] < tw) lo = mid + 1; else end = mid; }
-  if (lo < hi && exactTw[lo] === tw) return exactDist[lo];
-  return 8;
-}
 
 
 // ------------------------------------------------------- corner distances
@@ -395,6 +309,233 @@ const distUDCombP = buildPruning(N_UD, udMove, 10, 140, combParityMove, 10, PHAS
 // combination/parity table, and that table again on the inverse state (the
 // projection is not inversion-invariant, so the inverse query can be
 // strictly stronger).
+// ------------------------------------------- symmetry-reduced exact table
+// Exact phase 1 distances to depth 8, quotiented by the 16 symmetries of
+// the cube that preserve the UD axis: 8 rotations acting by conjugation,
+// each optionally composed with the L/R mirror automorphism phiCube. All
+// cosets in one orbit share their phase 1 distance, so one entry per
+// orbit suffices (8,639,090 orbits to depth 8). The canonical form of a
+// coset is found through per-(slice, flip) representative tables, so a
+// lookup is a few array reads plus a short binary search in the bucket
+// of the canonical (slice, flip). A coset absent from the table is at
+// distance >= 9 and the lookup returns 9. Used at rem === 8 in dfs1,
+// where the depth 7 table can never prune but this one still can.
+// ORBIT_OFF=1 skips the build (lookup returns 0) for A/B measurement.
+const ORBIT_OFF = process.env.ORBIT_OFF === '1';
+const N_PAIR = N_SLICE * N_FLIP;
+const orbitOff = new Int32Array(N_PAIR + 1);
+let orbitTw = new Uint16Array(0);
+let orbitDist = new Uint8Array(0);
+let orbitPairRep = new Int32Array(0);
+let orbitPairActOff = new Int32Array(0);
+let orbitPairActs = new Int8Array(0);
+let orbitTwAct = [];
+function orbitLB(tw, fl, sl) {
+  const pk = sl * N_FLIP + fl;
+  let twBest = Infinity;
+  for (let i = orbitPairActOff[pk]; i < orbitPairActOff[pk + 1]; i++) {
+    const t = orbitTwAct[orbitPairActs[i]][tw];
+    if (t < twBest) twBest = t;
+  }
+  const ci = orbitPairRep[pk] * N_TWIST + twBest;
+  const b = (ci / N_TWIST) | 0, twr = ci % N_TWIST;
+  let lo = orbitOff[b];
+  const hi = orbitOff[b + 1];
+  let end = hi;
+  while (lo < end) { const mid = (lo + end) >> 1; if (orbitTw[mid] < twr) lo = mid + 1; else end = mid; }
+  if (lo < hi && orbitTw[lo] === twr) return orbitDist[lo];
+  return 9;
+}
+const OC_SIZE = 1 << 17, OC_MASK = OC_SIZE - 1;
+const ocKey = new Uint32Array(OC_SIZE).fill(4294967295);
+const ocVal = new Uint8Array(OC_SIZE);
+if (!ORBIT_OFF) {
+  // The 8 rotations, as cubies built from the facelet geometry (positions
+  // of corners and edges in a right-handed frame, y = UD axis).
+  const oCornerPos = [[1, 1, 1], [-1, 1, 1], [-1, 1, -1], [1, 1, -1], [1, -1, 1], [-1, -1, 1], [-1, -1, -1], [1, -1, -1]];
+  const oEdgePos = [[1, 1, 0], [0, 1, 1], [-1, 1, 0], [0, 1, -1], [1, -1, 0], [0, -1, 1], [-1, -1, 0], [0, -1, -1], [1, 0, 1], [-1, 0, 1], [-1, 0, -1], [1, 0, -1]];
+  const rotCubies = [];
+  for (const sy of [1, -1]) for (const swap of [0, 1]) for (const sx of [1, -1]) for (const sz of [1, -1]) {
+    const M = (v) => swap === 0 ? [sx * v[0], sy * v[1], sz * v[2]] : [sx * v[2], sy * v[1], sz * v[0]];
+    const c1 = M([1, 0, 0]), c2 = M([0, 1, 0]), c3 = M([0, 0, 1]);
+    const det = c1[0] * (c2[1] * c3[2] - c2[2] * c3[1]) - c1[1] * (c2[0] * c3[2] - c2[2] * c3[0]) + c1[2] * (c2[0] * c3[1] - c2[1] * c3[0]);
+    if (det !== 1) continue;
+    const S = { cp: new Array(8), co: [0, 0, 0, 0, 0, 0, 0, 0], ep: new Array(12), eo: new Array(12).fill(0) };
+    const findPos = (list, v) => list.findIndex((p) => p[0] === v[0] && p[1] === v[1] && p[2] === v[2]);
+    for (let j = 0; j < 8; j++) S.cp[findPos(oCornerPos, M(oCornerPos[j]))] = j;
+    for (let j = 0; j < 12; j++) {
+      const i = findPos(oEdgePos, M(oEdgePos[j]));
+      S.ep[i] = j;
+      const dRef = j <= 7 ? [0, Math.sign(oEdgePos[j][1]), 0] : [0, 0, Math.sign(oEdgePos[j][2])];
+      const md = M(dRef);
+      S.eo[i] = j <= 7 ? (md[1] !== 0 ? 0 : 1) : (md[2] !== 0 ? 0 : 1);
+    }
+    rotCubies.push(S);
+  }
+  const rotInv = rotCubies.map((s) => inverseCube(s));
+  // Coordinate actions of the rotations. Twist and slice by direct
+  // conjugation of representatives; flip through the composition formula
+  // eo'[to] = S.eo[C.ep[Sinv.ep[to]]] + C.eo[Sinv.ep[to]] + Sinv.eo[to],
+  // where for fixed (rotation, slice) the first and third terms are
+  // constants and the middle term permutes the flip bits (bit 11 of a
+  // flip coordinate is the parity of the other eleven).
+  const flipParity = new Uint8Array(N_FLIP);
+  for (let v = 1; v < N_FLIP; v++) flipParity[v] = flipParity[v >> 1] ^ (v & 1);
+  const twRot = [], flRot = [], slRot = [];
+  for (let g = 0; g < 8; g++) {
+    const S = rotCubies[g], Si = rotInv[g];
+    const conj = (c) => multiplyCubie(multiplyCubie(S, c), Si);
+    const tt = new Uint16Array(N_TWIST), tf = new Uint16Array(N_PAIR), ts = new Uint16Array(N_SLICE);
+    for (let v = 0; v < N_TWIST; v++) tt[v] = twistOf(conj(repTwist(v)));
+    for (let v = 0; v < N_SLICE; v++) ts[v] = sliceOf(conj(repSlice(v)));
+    for (let sl = 0; sl < N_SLICE; sl++) {
+      const E = repSlice(sl).ep;
+      const P = new Int8Array(12), Q = new Int8Array(12);
+      for (let to = 0; to < 12; to++) { P[to] = Si.ep[to]; Q[to] = (S.eo[E[P[to]]] + Si.eo[to]) & 1; }
+      // The map fl -> out is affine over GF(2): out = base ^ (XOR of the
+      // per-input-bit masks) ^ (parity ? Mpar : 0). Two small split tables
+      // (edge positions 0..5 and 6..10) turn each entry into 3 lookups.
+      let base = 0;
+      const M = new Int32Array(11);
+      let Mpar = 0;
+      for (let i = 0; i < 11; i++) {
+        base |= Q[i] << (10 - i);
+        if (P[i] < 11) M[P[i]] |= 1 << (10 - i); else Mpar |= 1 << (10 - i);
+      }
+      const Tlo = new Int32Array(64), Thi = new Int32Array(32);
+      const Mlo = [M[5], M[4], M[3], M[2], M[1], M[0]];
+      for (let v = 1; v < 64; v++) { const b = v & -v; Tlo[v] = Tlo[v ^ b] ^ Mlo[31 - Math.clz32(b)]; }
+      const Mhi = [M[10], M[9], M[8], M[7], M[6]];
+      for (let v = 1; v < 32; v++) { const b = v & -v; Thi[v] = Thi[v ^ b] ^ Mhi[31 - Math.clz32(b)]; }
+      for (let fl = 0; fl < N_FLIP; fl++) {
+        tf[sl * N_FLIP + fl] = base ^ Tlo[fl >> 5] ^ Thi[fl & 31] ^ (flipParity[fl] ? Mpar : 0);
+      }
+    }
+    twRot.push(tt); flRot.push(tf); slRot.push(ts);
+  }
+  // Coordinate actions of the mirror (phiCube): each coordinate depends
+  // only on its own value.
+  const twPhi = new Uint16Array(N_TWIST), flPhi = new Uint16Array(N_FLIP), slPhi = new Uint16Array(N_SLICE);
+  for (let v = 0; v < N_TWIST; v++) twPhi[v] = twistOf(phiCube(repTwist(v)));
+  for (let v = 0; v < N_FLIP; v++) flPhi[v] = flipOf(phiCube(repFlip(v)));
+  for (let v = 0; v < N_SLICE; v++) slPhi[v] = sliceOf(phiCube(repSlice(v)));
+  // The 16 actions: 0..7 rotations, 8..15 rotation after mirror.
+  const flAct = [];
+  orbitTwAct = [];
+  const slAct = [];
+  for (let a = 0; a < 16; a++) {
+    const g = a % 8, mir = a >= 8;
+    const tt = new Uint16Array(N_TWIST), tf = new Uint16Array(N_PAIR), ts = new Uint16Array(N_SLICE);
+    for (let v = 0; v < N_TWIST; v++) tt[v] = mir ? twRot[g][twPhi[v]] : twRot[g][v];
+    for (let v = 0; v < N_SLICE; v++) ts[v] = mir ? slRot[g][slPhi[v]] : slRot[g][v];
+    for (let sl = 0; sl < N_SLICE; sl++) for (let fl = 0; fl < N_FLIP; fl++) {
+      tf[sl * N_FLIP + fl] = mir ? flRot[g][slPhi[sl] * N_FLIP + flPhi[fl]] : flRot[g][sl * N_FLIP + fl];
+    }
+    orbitTwAct.push(tt); flAct.push(tf); slAct.push(ts);
+  }
+  // Per-pair canonical representatives: the smallest (slice, flip) a
+  // pair can be carried to, and the actions achieving it (usually one).
+  orbitPairRep = new Int32Array(N_PAIR);
+  orbitPairActOff = new Int32Array(N_PAIR + 1);
+  orbitPairActs = new Int8Array(N_PAIR * 2);
+  {
+    let flatLen = 0;
+    for (let pk = 0; pk < N_PAIR; pk++) {
+      const sl = (pk / N_FLIP) | 0;
+      let bestPair = Infinity;
+      const acts = [];
+      for (let a = 0; a < 16; a++) {
+        const p = slAct[a][sl] * N_FLIP + flAct[a][pk];
+        if (p < bestPair) { bestPair = p; acts.length = 0; acts.push(a); }
+        else if (p === bestPair) acts.push(a);
+      }
+      orbitPairRep[pk] = bestPair;
+      orbitPairActOff[pk] = flatLen;
+      for (const a of acts) orbitPairActs[flatLen++] = a;
+    }
+    orbitPairActOff[N_PAIR] = flatLen;
+  }
+  // Rank the canonical pairs (pairs that are their own representative)
+  // so the BFS can use a compact bitmap instead of a hash table.
+  const pairRank = new Int32Array(N_PAIR).fill(-1);
+  let nCanonPairs = 0;
+  for (let pk = 0; pk < N_PAIR; pk++) if (orbitPairRep[pk] === pk) pairRank[pk] = nCanonPairs++;
+  const canonIdx = (tw, fl, sl) => {
+    const pk = sl * N_FLIP + fl;
+    let twBest = Infinity;
+    for (let i = orbitPairActOff[pk]; i < orbitPairActOff[pk + 1]; i++) {
+      const t = orbitTwAct[orbitPairActs[i]][tw];
+      if (t < twBest) twBest = t;
+    }
+    return orbitPairRep[pk] * N_TWIST + twBest;
+  };
+  // BFS over canonical cosets to depth 8, then the bucketed store.
+  const foundIdx = new Uint32Array(9000000);
+  const foundDist = new Uint8Array(9000000);
+  let nFound = 0;
+  {
+    const seen = new Uint8Array(Math.ceil(nCanonPairs * N_TWIST / 8));
+    const seenSet = (rIdx) => {
+      const byte = rIdx >>> 3, bit = 1 << (rIdx & 7);
+      if ((seen[byte] & bit) !== 0) return false;
+      seen[byte] |= bit;
+      return true;
+    };
+    seenSet(pairRank[0] * N_TWIST);
+    foundIdx[nFound] = 0; foundDist[nFound] = 0; nFound++;
+    let frontier = new Uint32Array(1); frontier[0] = 0;
+    for (let d = 0; d < 8; d++) {
+      const next = new Uint32Array(frontier.length * 16 + 64);
+      let nLen = 0;
+      for (let i = 0; i < frontier.length; i++) {
+        const idx = frontier[i];
+        const tw = idx % N_TWIST, t1 = (idx - tw) / N_TWIST, fl = t1 % N_FLIP, sl = (t1 - fl) / N_FLIP;
+        const tb = tw * 18, fb = fl * 18, sb = sl * 18;
+        for (let m = 0; m < 18; m++) {
+          const tw2 = twistMove[tb + m], fl2 = flipMove[fb + m], sl2 = sliceMove[sb + m];
+          const pk2 = sl2 * N_FLIP + fl2;
+          let twBest = Infinity;
+          for (let j = orbitPairActOff[pk2]; j < orbitPairActOff[pk2 + 1]; j++) {
+            const t = orbitTwAct[orbitPairActs[j]][tw2];
+            if (t < twBest) twBest = t;
+          }
+          const cp = orbitPairRep[pk2];
+          if (seenSet(pairRank[cp] * N_TWIST + twBest)) {
+            const ci = cp * N_TWIST + twBest;
+            next[nLen++] = ci; foundIdx[nFound] = ci; foundDist[nFound] = d + 1; nFound++;
+          }
+        }
+      }
+      frontier = next.subarray(0, nLen);
+    }
+  }
+  orbitTw = new Uint16Array(nFound);
+  orbitDist = new Uint8Array(nFound);
+  {
+    const counts = new Int32Array(N_PAIR);
+    for (let i = 0; i < nFound; i++) counts[(foundIdx[i] / N_TWIST) | 0]++;
+    let acc = 0;
+    for (let b = 0; b < counts.length; b++) { orbitOff[b] = acc; acc += counts[b]; }
+    orbitOff[counts.length] = acc;
+    const cursor = Int32Array.from(orbitOff.subarray(0, counts.length));
+    for (let i = 0; i < nFound; i++) {
+      const idx = foundIdx[i];
+      const pos = cursor[(idx / N_TWIST) | 0]++;
+      orbitTw[pos] = idx % N_TWIST;
+      orbitDist[pos] = foundDist[i];
+    }
+    for (let b = 0; b < counts.length; b++) {
+      const lo = orbitOff[b], hi = orbitOff[b + 1];
+      for (let i = lo + 1; i < hi; i++) {
+        const tv = orbitTw[i], dv = orbitDist[i];
+        let j = i - 1;
+        while (j >= lo && orbitTw[j] > tv) { orbitTw[j + 1] = orbitTw[j]; orbitDist[j + 1] = orbitDist[j]; j--; }
+        orbitTw[j + 1] = tv; orbitDist[j + 1] = dv;
+      }
+    }
+  }
+}
+
 function hPhase2(corner, ud, sp) {
   const comb = cornerCombOfCP[corner], par = parityOfCP[corner];
   let h = Math.max(distCornerSlice[corner * 24 + sp], distUDSlice[ud * 24 + sp], distUDCombP[ud * 140 + comb * 2 + par]);
@@ -523,7 +664,7 @@ function searchPhase2(corner, ud, sp, maxDepth, path, budget, memo) {
 // lands in G1, shortest bound first, and offer each to phase 2.
 function solveView(start, budget, best, p2cap, singleCall, maxBound) {
   const twist0 = twistOf(start), flip0 = flipOf(start), slice0 = sliceOf(start), corner0 = cornerOf(start);
-  const h0 = Math.max(distSliceTwist[slice0 * N_TWIST + twist0], distSliceFlip[slice0 * N_FLIP + flip0], distTwistFlip[twist0 * N_FLIP + flip0], exactLB(slice0, flip0, twist0));
+  const h0 = Math.max(distSliceTwist[slice0 * N_TWIST + twist0], distSliceFlip[slice0 * N_FLIP + flip0], distTwistFlip[twist0 * N_FLIP + flip0], orbitLB(twist0, flip0, slice0));
   const path1 = [];
   const memo = new Map();
   function dfs1(twist, flip, slice, corner, g, bound, prevFace) {
@@ -563,14 +704,15 @@ function solveView(start, budget, best, p2cap, singleCall, maxBound) {
     if (hC > h) h = hC;
     const rem = bound - g;
     if (h > rem) return;
-    if (!EXACT_OFF && rem <= 7) {
-      const b = slice * N_FLIP + flip;
-      let lo = exactOff[b];
-      const hi = exactOff[b + 1];
-      let end = hi;
-      while (lo < end) { const mid = (lo + end) >> 1; if (exactTw[mid] < twist) lo = mid + 1; else end = mid; }
-      const ex = lo < hi && exactTw[lo] === twist ? exactDist[lo] : 8;
-      if (ex > rem) return;
+    if (rem >= 4 && rem <= 8) {
+      const sidx = (slice * N_FLIP + flip) * N_TWIST + twist;
+      const ch = Math.imul(sidx, 2654435761) >>> 15 & OC_MASK;
+      if (ocKey[ch] === sidx) { if (ocVal[ch] > rem) return; }
+      else {
+        const od = orbitLB(twist, flip, slice);
+        ocKey[ch] = sidx; ocVal[ch] = od;
+        if (od > rem) return;
+      }
     }
     const tRem = best.moves.length - 1 - g;
     if (tRem <= 7) {
@@ -598,7 +740,7 @@ function solveView(start, budget, best, p2cap, singleCall, maxBound) {
 // nodes an easy cube does not spend flow to the harder ones. A cube already
 // solved in 15 or fewer stops early: the remaining gain is small next to
 // what the same nodes buy on a 20-move cube.
-const TOTAL_NODE_BUDGET = Number(process.env.TOTAL_BUDGET ?? 170000000);
+const TOTAL_NODE_BUDGET = Number(process.env.TOTAL_BUDGET ?? 150000000);
 const BASE_PER_CUBE = Number(process.env.BASE_BUDGET ?? 8000000);
 function solveCube(facelets, allowance, initialBest, stopAt, p2cap, singleCall, mirror, maxBound, udOnly) {
   const cube = fromFacelets(facelets);
@@ -680,7 +822,7 @@ function premovePass(cube, facelets, incumbent, allowance, baseBound, kMin, kMax
           if (lb2 > lb) lb = lb2;
           const lb3 = distTwistFlip[tw * N_FLIP + fl];
           if (lb3 > lb) lb = lb3;
-          const ex = exactLB(sl, fl, tw);
+          const ex = orbitLB(tw, fl, sl);
           if (ex > lb) lb = ex;
           if (lb > maxBound) return;
           const holder = { moves: new Array(best.length - k).fill(0) };
@@ -725,7 +867,7 @@ if (process.env.MEASURE === '1') {
     const cnt = (twist, flip, slice, g, prevFace) => {
       nodes++;
       if (g === bound) return;
-      const h = Math.max(distSliceTwist[slice * N_TWIST + twist], distSliceFlip[slice * N_FLIP + flip], distTwistFlip[twist * N_FLIP + flip], exactLB(slice, flip, twist));
+      const h = Math.max(distSliceTwist[slice * N_TWIST + twist], distSliceFlip[slice * N_FLIP + flip], distTwistFlip[twist * N_FLIP + flip], orbitLB(twist, flip, slice));
       if (h > bound - g) return;
       for (let m = 0; m < 18; m++) {
         const face = (m / 3) | 0;
@@ -735,7 +877,7 @@ if (process.env.MEASURE === '1') {
       }
     };
     cnt(tw0, fl0, sl0, 0, -1);
-    console.log(`bound ${bound}: ${nodes} nodes, ${Date.now() - t0} ms (exact ${EXACT_OFF ? 'OFF' : 'ON'})`);
+    console.log(`bound ${bound}: ${nodes} nodes, ${Date.now() - t0} ms (orbit ${ORBIT_OFF ? 'OFF' : 'ON'})`);
   }
   process.exit(0);
 }
