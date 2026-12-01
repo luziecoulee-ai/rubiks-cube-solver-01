@@ -438,6 +438,21 @@ const VIEWS = [
 VIEWS[1].unmap = (m) => { const n = FACE_NORMALS[(m / 3) | 0]; const b = faceFromNormal([n[0], n[2], -n[1]]); return b * 3 + m % 3; };
 VIEWS[2].unmap = (m) => { const n = FACE_NORMALS[(m / 3) | 0]; const b = faceFromNormal([n[1], -n[0], n[2]]); return b * 3 + m % 3; };
 function applyPerm(s, perm) { const out = new Array(54); for (let i = 0; i < 54; i++) out[i] = s[perm[i]]; return out.join(''); }
+// A view is a change of coordinate frame: rotate the sticker positions AND
+// relabel the colors so the rotated centers land on the fixed U/R/F/D/L/B
+// centers again. Without the relabeling the rotated facelets parse to an
+// impossible cubie state (corner and edge parity disagree), and no search
+// in that frame can ever find a solution.
+const FACE_NAMES = 'URFDLB';
+function viewFacelets(facelets, view) {
+  if (view.perm === null) return facelets;
+  const f = applyPerm(facelets, view.perm);
+  const relabel = {};
+  for (let i = 0; i < 6; i++) relabel[f[i * 9 + 4]] = FACE_NAMES[i];
+  let out = '';
+  for (let i = 0; i < 54; i++) out += relabel[f[i]];
+  return out;
+}
 
 // ------------------------------------------------------------------ searches
 // Move-sequence pruning shared by both phases: on one axis, turns must come
@@ -548,7 +563,7 @@ function solveView(start, budget, best, p2cap, singleCall, maxBound) {
     if (hC > h) h = hC;
     const rem = bound - g;
     if (h > rem) return;
-    if (!EXACT_OFF && rem < 12) {
+    if (!EXACT_OFF && rem <= 7) {
       const b = slice * N_FLIP + flip;
       let lo = exactOff[b];
       const hi = exactOff[b + 1];
@@ -583,7 +598,7 @@ function solveView(start, budget, best, p2cap, singleCall, maxBound) {
 // nodes an easy cube does not spend flow to the harder ones. A cube already
 // solved in 15 or fewer stops early: the remaining gain is small next to
 // what the same nodes buy on a 20-move cube.
-const TOTAL_NODE_BUDGET = Number(process.env.TOTAL_BUDGET ?? 200000000);
+const TOTAL_NODE_BUDGET = Number(process.env.TOTAL_BUDGET ?? 170000000);
 const BASE_PER_CUBE = Number(process.env.BASE_BUDGET ?? 8000000);
 function solveCube(facelets, allowance, initialBest, stopAt, p2cap, singleCall, mirror, maxBound, udOnly) {
   const cube = fromFacelets(facelets);
@@ -600,7 +615,7 @@ function solveCube(facelets, allowance, initialBest, stopAt, p2cap, singleCall, 
     runs.push({ target: inverseCube(cube), unmap: (ms) => invertMoves(ms) });
   } else {
     for (const view of VIEWS) {
-      const viewCube = view.perm === null ? cube : fromFacelets(applyPerm(facelets, view.perm));
+      const viewCube = view.perm === null ? cube : fromFacelets(viewFacelets(facelets, view));
       for (const inverse of [false, true]) {
         runs.push({
           target: inverse ? inverseCube(viewCube) : viewCube,
@@ -645,7 +660,7 @@ function premovePass(cube, facelets, incumbent, allowance, baseBound, kMin, kMax
   const budget = { left: allowance };
   const frames = [];
   for (const view of views) {
-    const vc = view.perm === null ? cube : fromFacelets(applyPerm(facelets, view.perm));
+    const vc = view.perm === null ? cube : fromFacelets(viewFacelets(facelets, view));
     for (const inverse of [false, true]) frames.push({ view, inverse, T: inverse ? inverseCube(vc) : vc });
   }
   for (let k = kMin; k <= kMax; k++) {
