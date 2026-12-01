@@ -643,52 +643,53 @@ const IDENTITY_CUBE = fromFacelets('UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLL
 function premovePass(cube, facelets, incumbent, allowance, baseBound, kMin, kMax, views) {
   let best = incumbent;
   const budget = { left: allowance };
+  const frames = [];
   for (const view of views) {
     const vc = view.perm === null ? cube : fromFacelets(applyPerm(facelets, view.perm));
-    for (const inverse of [false, true]) {
-      const T = inverse ? inverseCube(vc) : vc;
-      for (let k = kMin; k <= kMax; k++) {
-        if (best.length <= 16 || budget.left <= 0) break;
-        const maxBound = baseBound - k;
-        const X = [];
-        const gen = (xcube, prevFace) => {
-          if (budget.left <= 0) return;
-          if (X.length === k) {
-            const D = multiplyCubie(xcube, T);
-            const tw = twistOf(D), fl = flipOf(D), sl = sliceOf(D);
-            let lb = distSliceTwist[sl * N_TWIST + tw];
-            const lb2 = distSliceFlip[sl * N_FLIP + fl];
-            if (lb2 > lb) lb = lb2;
-            const lb3 = distTwistFlip[tw * N_FLIP + fl];
-            if (lb3 > lb) lb = lb3;
-            const ex = exactLB(sl, fl, tw);
-            if (ex > lb) lb = ex;
-            if (lb > maxBound) return;
-            const holder = { moves: new Array(best.length - k).fill(0) };
-            solveView(D, budget, holder, 99, true, maxBound);
-            if (holder.moves.length < best.length - k) {
-              let cand = holder.moves.concat(X);
-              if (inverse) cand = invertMoves(cand);
-              if (view.perm !== null) cand = cand.map(view.unmap);
-              if (cand.length < best.length && isSolved(applyMoves(cube, cand))) best = cand;
-            }
-            return;
-          }
-          for (let m = 0; m < 18; m++) {
-            const face = (m / 3) | 0;
-            if (prevFace >= 0 && AXIS[face] === AXIS[prevFace] && face <= prevFace) continue;
-            if (X.length === 0 && IS_P2[m]) continue;
-            X.push(m);
-            gen(applyMoves(xcube, [m]), face);
-            X.pop();
-            if (budget.left <= 0) return;
-          }
-        };
-        gen(IDENTITY_CUBE, -1);
-      }
-      if (best.length <= 16 || budget.left <= 0) break;
-    }
+    for (const inverse of [false, true]) frames.push({ view, inverse, T: inverse ? inverseCube(vc) : vc });
+  }
+  for (let k = kMin; k <= kMax; k++) {
     if (best.length <= 16 || budget.left <= 0) break;
+    const maxBound = baseBound - k;
+    for (const frame of frames) {
+      if (best.length <= 16 || budget.left <= 0) break;
+      const { view, inverse, T } = frame;
+      const X = [];
+      const gen = (xcube, prevFace) => {
+        if (budget.left <= 0) return;
+        if (X.length === k) {
+          const D = multiplyCubie(xcube, T);
+          const tw = twistOf(D), fl = flipOf(D), sl = sliceOf(D);
+          let lb = distSliceTwist[sl * N_TWIST + tw];
+          const lb2 = distSliceFlip[sl * N_FLIP + fl];
+          if (lb2 > lb) lb = lb2;
+          const lb3 = distTwistFlip[tw * N_FLIP + fl];
+          if (lb3 > lb) lb = lb3;
+          const ex = exactLB(sl, fl, tw);
+          if (ex > lb) lb = ex;
+          if (lb > maxBound) return;
+          const holder = { moves: new Array(best.length - k).fill(0) };
+          solveView(D, budget, holder, 99, true, maxBound);
+          if (holder.moves.length < best.length - k) {
+            let cand = holder.moves.concat(X);
+            if (inverse) cand = invertMoves(cand);
+            if (view.perm !== null) cand = cand.map(view.unmap);
+            if (cand.length < best.length && isSolved(applyMoves(cube, cand))) best = cand;
+          }
+          return;
+        }
+        for (let m = 0; m < 18; m++) {
+          const face = (m / 3) | 0;
+          if (prevFace >= 0 && AXIS[face] === AXIS[prevFace] && face <= prevFace) continue;
+          if (X.length === 0 && IS_P2[m]) continue;
+          X.push(m);
+          gen(applyMoves(xcube, [m]), face);
+          X.pop();
+          if (budget.left <= 0) return;
+        }
+      };
+      gen(IDENTITY_CUBE, -1);
+    }
   }
   return { moves: best, used: allowance - budget.left };
 }
@@ -739,12 +740,12 @@ premEligible.sort((a, b) => (bestById.get(b)?.length ?? 99) - (bestById.get(a)?.
 for (const id of premEligible) {
   if (poolLeft <= 0) break;
   const share = Math.min(poolLeft, 25000000);
-  const { moves, used } = premovePass(fromFacelets(faceletsById.get(id)), faceletsById.get(id), bestById.get(id), share, 12, 1, 3, VIEWS);
+  const { moves, used } = premovePass(fromFacelets(faceletsById.get(id)), faceletsById.get(id), bestById.get(id), share, 12, 1, 4, VIEWS);
   poolLeft -= used;
   if (moves !== null && moves.length < bestById.get(id).length) bestById.set(id, moves);
   if (process.env.REPORT === '1') console.error(`premoveB ${id}: -> ${moves?.length} (used ${used}, pool ${poolLeft})`);
 }
-const hardEligible = ids.filter((id) => { const m = bestById.get(id); return m !== null && m.length >= 18; });
+const hardEligible = ids.filter((id) => { const m = bestById.get(id); return m !== null && m.length >= 17; });
 hardEligible.sort((a, b) => (bestById.get(b)?.length ?? 99) - (bestById.get(a)?.length ?? 99));
 for (const id of hardEligible) {
   if (poolLeft <= 0) break;
