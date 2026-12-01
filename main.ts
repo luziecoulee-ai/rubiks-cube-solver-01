@@ -881,36 +881,58 @@ if (process.env.MEASURE === '1') {
   }
   process.exit(0);
 }
-// Pass 1: every cube gets the same base budget. Pass 2: whatever is left of
-// the pool goes to the cubes still at 18+ moves, worst first, each resuming
-// from its incumbent (only strictly shorter totals are searched for).
+// v36: Fable proposal 1 -- search in ascending outer length a, all frames.
+// Cheap initial solutions first (bound 11, UD only), then the full a<=12
+// range (k=0 via solveCube on all frames, k=1..4 via premovePass), then
+// a=13 with whatever pool remains, worst cubes first throughout.
 let poolLeft = TOTAL_NODE_BUDGET;
 const bestById = new Map();
 for (const id of ids) {
-  const { moves, used } = solveCube(faceletsById.get(id), BASE_PER_CUBE, null, 15, 99, true, false, 13, true);
-  poolLeft -= used;
-  bestById.set(id, moves);
-  if (process.env.REPORT === '1') console.error(`pass1 ${id}: -> ${moves?.length} (used ${used}, pool ${poolLeft})`);
+  let r = solveCube(faceletsById.get(id), 1500000, null, 15, 99, true, false, 11, true);
+  poolLeft -= r.used;
+  if (r.moves === null || r.moves === undefined) {
+    r = solveCube(faceletsById.get(id), BASE_PER_CUBE, null, 15, 99, true, false, 13, true);
+    poolLeft -= r.used;
+  }
+  bestById.set(id, r.moves);
+  if (process.env.REPORT === '1') console.error(`init ${id}: -> ${r.moves?.length} (used ${r.used}, pool ${poolLeft})`);
 }
-const premEligible = ids.filter((id) => { const m = bestById.get(id); return m !== null && m.length >= 17; });
-premEligible.sort((a, b) => (bestById.get(b)?.length ?? 99) - (bestById.get(a)?.length ?? 99));
-for (const id of premEligible) {
+function worstFirst(list) {
+  return list
+    .filter((id) => { const m = bestById.get(id); return m !== null && m !== undefined; })
+    .sort((a, b) => bestById.get(b).length - bestById.get(a).length);
+}
+for (const id of worstFirst(ids.filter((id) => bestById.get(id)?.length >= 16))) {
+  if (poolLeft <= 0) break;
+  const share = Math.min(poolLeft, 8000000);
+  const { moves, used } = solveCube(faceletsById.get(id), share, bestById.get(id), 15, 99, true, false, 12, false);
+  poolLeft -= used;
+  if (moves !== null && moves !== undefined && moves.length < bestById.get(id).length) bestById.set(id, moves);
+  if (process.env.REPORT === '1') console.error(`a12k0 ${id}: -> ${moves?.length} (used ${used}, pool ${poolLeft})`);
+}
+for (const id of worstFirst(ids.filter((id) => bestById.get(id)?.length >= 16))) {
   if (poolLeft <= 0) break;
   const share = Math.min(poolLeft, 25000000);
   const { moves, used } = premovePass(fromFacelets(faceletsById.get(id)), faceletsById.get(id), bestById.get(id), share, 12, 1, 4, VIEWS);
   poolLeft -= used;
   if (moves !== null && moves.length < bestById.get(id).length) bestById.set(id, moves);
-  if (process.env.REPORT === '1') console.error(`premoveB ${id}: -> ${moves?.length} (used ${used}, pool ${poolLeft})`);
+  if (process.env.REPORT === '1') console.error(`a12pre ${id}: -> ${moves?.length} (used ${used}, pool ${poolLeft})`);
 }
-const hardEligible = ids.filter((id) => { const m = bestById.get(id); return m !== null && m.length >= 17; });
-hardEligible.sort((a, b) => (bestById.get(b)?.length ?? 99) - (bestById.get(a)?.length ?? 99));
-for (const id of hardEligible) {
+for (const id of worstFirst(ids.filter((id) => bestById.get(id)?.length >= 17))) {
+  if (poolLeft <= 0) break;
+  const share = Math.min(poolLeft, 12000000);
+  const { moves, used } = solveCube(faceletsById.get(id), share, bestById.get(id), 0, 99, true, false, 13, false);
+  poolLeft -= used;
+  if (moves !== null && moves !== undefined && moves.length < bestById.get(id).length) bestById.set(id, moves);
+  if (process.env.REPORT === '1') console.error(`a13k0 ${id}: -> ${moves?.length} (used ${used}, pool ${poolLeft})`);
+}
+for (const id of worstFirst(ids.filter((id) => bestById.get(id)?.length >= 17))) {
   if (poolLeft <= 0) break;
   const share = Math.min(poolLeft, 40000000);
-  const { moves, used } = premovePass(fromFacelets(faceletsById.get(id)), faceletsById.get(id), bestById.get(id), share, 13, 2, 3, [VIEWS[0]]);
+  const { moves, used } = premovePass(fromFacelets(faceletsById.get(id)), faceletsById.get(id), bestById.get(id), share, 13, 1, 4, VIEWS);
   poolLeft -= used;
   if (moves !== null && moves.length < bestById.get(id).length) bestById.set(id, moves);
-  if (process.env.REPORT === '1') console.error(`premoveC ${id}: -> ${moves?.length} (used ${used}, pool ${poolLeft})`);
+  if (process.env.REPORT === '1') console.error(`a13pre ${id}: -> ${moves?.length} (used ${used}, pool ${poolLeft})`);
 }
 for (const id of ids) {
   const moves = bestById.get(id);
